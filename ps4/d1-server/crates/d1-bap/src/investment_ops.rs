@@ -382,4 +382,196 @@ mod tests {
         assert!(e.push.is_none());
         assert_eq!(parse_result(&e.reply), Some((0, 589)));
     }
+
+    // ── round trips at the edges (synthetic values only) ─────────────────────────────────────────
+
+    /// Every signed field at its type's MIN/MAX, and the u64s at 0 and MAX, survive encode→decode.
+    #[test]
+    fn every_request_round_trips_at_its_field_limits() {
+        let sel = |instanced, instance, index| ItemSelector {
+            instanced,
+            instance,
+            index,
+        };
+        let reqs = [
+            Request::ItemFlags {
+                item: sel(false, 0, i16::MIN),
+                flags: i32::MIN,
+            },
+            Request::ItemFlags {
+                item: sel(true, u64::MAX, i16::MAX),
+                flags: i32::MAX,
+            },
+            Request::ActivateNode {
+                item: 0,
+                node: i8::MIN,
+            },
+            Request::ActivateNode {
+                item: u64::MAX,
+                node: i8::MAX,
+            },
+            Request::ChangeNodeStep {
+                item: u64::MAX,
+                node: i8::MIN,
+            },
+            Request::ChangeNodeStep {
+                item: 0,
+                node: i8::MAX,
+            },
+            Request::Infuse {
+                target: u64::MAX,
+                node: i8::MIN,
+                source: 0,
+            },
+            Request::Infuse {
+                target: 0,
+                node: i8::MAX,
+                source: u64::MAX,
+            },
+            Request::VendorInteract {
+                vendor: i8::MIN,
+                a: i16::MIN,
+                b: i16::MAX,
+                sale: i32::MIN,
+            },
+            Request::VendorInteract {
+                vendor: i8::MAX,
+                a: i16::MAX,
+                b: i16::MIN,
+                sale: i32::MAX,
+            },
+            Request::RedeemRecordReward { reward: i16::MIN },
+            Request::RedeemRecordReward { reward: i16::MAX },
+            Request::UnsealBook { book: i8::MIN },
+            Request::UnsealBook { book: i8::MAX },
+            Request::ClaimTableReward {
+                entry: i16::MIN,
+                row: i8::MAX,
+                table: i8::MIN,
+            },
+            Request::ClaimTableReward {
+                entry: i16::MAX,
+                row: i8::MIN,
+                table: i8::MAX,
+            },
+        ];
+        for r in reqs {
+            let (service, body) = encode(&r);
+            assert_eq!(
+                body.len(),
+                request_bits(service).unwrap().div_ceil(8),
+                "{r:?}"
+            );
+            assert_eq!(decode(service, &body), Some(r), "{r:?}");
+        }
+    }
+
+    /// Any body of the right length (padding bits zero) decodes, and re-encodes to the same bytes.
+    #[test]
+    fn decode_then_encode_reproduces_the_bytes() {
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 56) as u8
+        };
+        for service in SERVICES {
+            let bits = request_bits(service).unwrap();
+            for _ in 0..64 {
+                let mut body: Vec<u8> = (0..bits.div_ceil(8)).map(|_| next()).collect();
+                let pad = body.len() * 8 - bits;
+                *body.last_mut().unwrap() &= 0xFFu8 << pad;
+                let req =
+                    decode(service, &body).unwrap_or_else(|| panic!("{service}: {body:02X?}"));
+                assert_eq!(encode(&req), (service, body.clone()), "{service}: {req:?}");
+            }
+        }
+    }
+
+    /// One byte short of the descriptor width is always refused, for every service.
+    #[test]
+    fn a_body_one_byte_short_is_refused_for_every_service() {
+        for service in SERVICES {
+            let len = request_bits(service).unwrap().div_ceil(8);
+            assert!(
+                decode(service, &vec![0xFF; len]).is_some(),
+                "{service}: positive control"
+            );
+            assert_eq!(decode(service, &vec![0xFF; len - 1]), None, "{service}");
+        }
+    }
+
+    /// 402 and 406 share a layout, so both decoders read the same body to the same fields.
+    #[test]
+    fn decode_item_action_agrees_with_decode_406() {
+        for (item, flags) in [
+            (
+                ItemSelector {
+                    instanced: false,
+                    instance: 0,
+                    index: -1,
+                },
+                0,
+            ),
+            (
+                ItemSelector {
+                    instanced: true,
+                    instance: u64::MAX,
+                    index: i16::MIN,
+                },
+                i32::MAX,
+            ),
+        ] {
+            let (_, body) = encode(&Request::ItemFlags { item, flags });
+            assert_eq!(decode_item_action(&body), Some((item, flags)));
+            assert_eq!(decode(406, &body), Some(Request::ItemFlags { item, flags }));
+        }
+    }
+
+    /// The reply body round-trips over the whole 4-bit status range and the i32 limits.
+    #[test]
+    fn result_body_round_trips_at_its_limits() {
+        for status in -1i8..=14 {
+            for value in [i32::MIN, -1, 0, 1, i32::MAX] {
+                let body = result_body(status, value);
+                assert_eq!(body.len(), 5, "36 bits");
+                assert_eq!(parse_result(&body), Some((status, value)));
+            }
+        }
+        assert_eq!(parse_result(&[0; 4]), None, "a short reply is refused");
+    }
+
+    /// The bit writer and reader are inverses at every width, plain and biased.
+    #[test]
+    fn bit_writer_and_reader_are_inverse_at_every_width() {
+        for width in 1..=64usize {
+            let umax = if width == 64 {
+                u64::MAX
+            } else {
+                (1u64 << width) - 1
+            };
+            let (smin, smax) = (
+                -(1i128 << (width - 1)) as i64,
+                ((1i128 << (width - 1)) - 1) as i64,
+            );
+            let mut w = BitWriter::default();
+            w.put(width, 0)
+                .put(width, umax)
+                .biased(width, smin)
+                .biased(width, smax)
+                .biased(width, 0);
+            assert_eq!(w.len(), 5 * width);
+            let bytes = w.bytes();
+            let mut r = Bits {
+                data: &bytes,
+                at: 0,
+            };
+            assert_eq!(r.take(width), Some(0), "width {width}");
+            assert_eq!(r.take(width), Some(umax), "width {width}");
+            assert_eq!(r.biased(width), Some(smin), "width {width}");
+            assert_eq!(r.biased(width), Some(smax), "width {width}");
+            assert_eq!(r.biased(width), Some(0), "width {width}");
+        }
+    }
 }
