@@ -522,4 +522,130 @@ mod tests {
             assert!(!is_pushable(id), "{id} must be a reply, never a push");
         }
     }
+
+    // ── cross-table consistency (expectations derived from the tables themselves) ───────────────
+
+    /// Every lookup is a first-match scan, so a duplicated id would make the later row unreachable.
+    #[test]
+    fn message_class_ids_are_unique() {
+        for (i, (id, _, name)) in MESSAGE_CLASS.iter().enumerate() {
+            assert!(
+                MESSAGE_CLASS[..i].iter().all(|(other, _, _)| other != id),
+                "id {id} ({name}) appears more than once in MESSAGE_CLASS"
+            );
+        }
+    }
+
+    /// For every registry row, all four lookups answer, and answer from that row.
+    #[test]
+    fn every_registry_row_is_reachable_through_every_lookup() {
+        for &(id, class, name) in MESSAGE_CLASS {
+            assert_eq!(message_name(id), Some(name), "message_name({id})");
+            assert_eq!(header_class(id), Some(class), "header_class({id})");
+            assert_eq!(
+                header_len(id),
+                Some(HEADER_LEN[class as usize]),
+                "header_len({id})"
+            );
+            assert_eq!(
+                header_carries_status(id),
+                Some(HEADER_FLAGS[class as usize] & HEADER_FLAG_HAS_STATUS != 0),
+                "header_carries_status({id})"
+            );
+        }
+    }
+
+    /// Across the whole id space the lookups are present or absent together: a name implies a
+    /// class, a class implies a length and a status answer, and nothing else is invented.
+    #[test]
+    fn header_lookups_are_present_or_absent_together_for_every_id() {
+        for id in 0..=u16::MAX {
+            let name = message_name(id);
+            let class = header_class(id);
+            let len = header_len(id);
+            let status = header_carries_status(id);
+            assert_eq!(name.is_some(), class.is_some(), "id {id}: name vs class");
+            assert_eq!(class.is_some(), len.is_some(), "id {id}: class vs len");
+            assert_eq!(
+                class.is_some(),
+                status.is_some(),
+                "id {id}: class vs status"
+            );
+            if let Some(c) = class {
+                assert_eq!(
+                    len,
+                    Some(HEADER_LEN[c as usize]),
+                    "id {id}: len must follow class {c}"
+                );
+            }
+        }
+    }
+
+    /// `policy_for` and `response_for` scan the same table and must agree for every id.
+    #[test]
+    fn policy_for_and_response_for_agree_for_every_id() {
+        for id in 0..=u16::MAX {
+            let expected = match policy_for(id) {
+                None => ResponsePolicy::Unknown,
+                Some(row) => {
+                    assert_eq!(
+                        row.request, id,
+                        "policy_for({id}) returned another id's row"
+                    );
+                    match row.response {
+                        Some(resp) => ResponsePolicy::Expects(resp),
+                        None => ResponsePolicy::FireAndForget,
+                    }
+                }
+            };
+            assert_eq!(response_for(id), expected, "response_for({id})");
+        }
+    }
+
+    /// Duplicate request ids are allowed only when the rows agree on the wire pair, since the
+    /// lookups take the first match.
+    #[test]
+    fn duplicate_policy_rows_agree_on_the_response() {
+        for (i, row) in POLICIES.iter().enumerate() {
+            for earlier in &POLICIES[..i] {
+                if earlier.request == row.request {
+                    assert_eq!(
+                        earlier.response, row.response,
+                        "request {} has rows {} and {} with different responses",
+                        row.request, earlier.policy_class, row.policy_class
+                    );
+                }
+            }
+        }
+    }
+
+    /// Ours-to-push is a subset of pushable for every id, not only for the listed ones.
+    #[test]
+    fn is_ours_to_push_implies_is_pushable_for_every_id() {
+        for id in 0..=u16::MAX {
+            if is_ours_to_push(id) {
+                assert!(
+                    is_pushable(id),
+                    "is_ours_to_push({id}) but not is_pushable({id})"
+                );
+            }
+        }
+    }
+
+    /// Each set is a set: a duplicated entry would hide a missing one behind the fixed array size.
+    #[test]
+    fn push_sets_have_no_duplicates() {
+        for (i, id) in PUSH_ACCEPT_SET.iter().enumerate() {
+            assert!(
+                !PUSH_ACCEPT_SET[..i].contains(id),
+                "{id} repeated in PUSH_ACCEPT_SET"
+            );
+        }
+        for (i, id) in OURS_TO_PUSH.iter().enumerate() {
+            assert!(
+                !OURS_TO_PUSH[..i].contains(id),
+                "{id} repeated in OURS_TO_PUSH"
+            );
+        }
+    }
 }
